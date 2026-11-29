@@ -70,6 +70,7 @@ class AnimaStyleTrainer(MossImageStyleTrainer):
     def prepare_dataset(self, components, loader, config, device):
         tags = None
         pairs = loader.dataset.artist_pairs
+        components.artist_pairs = pairs
         if config.get("jpeg_denoiser", {}).get("enabled", False) and (pairs is None or config.get("cache_latents", False)):
             raise ValueError("JPEG denoising requires an artist index and online VAE encoding; disable latent caching")
         if config.get("tag_cache"):
@@ -88,10 +89,8 @@ class AnimaStyleTrainer(MossImageStyleTrainer):
             if len(selected) != len(pairs.rows):
                 pairs.restrict_to_indices(selected)
             components.cached_tags = tags
-            components.artist_pairs = pairs
             if getattr(components, "latent_cache", None) is not None:
                 pairs.skip_image_reads = True
-                components.artist_pairs = pairs
                 loader.dataset.latent_cache = components.latent_cache
             logger.info("Using cached Anima captions for %d images; tagger unloaded; training image reads=%s",
                         len(pairs.rows), "disabled" if pairs.skip_image_reads else "enabled")
@@ -206,20 +205,25 @@ class AnimaStyleTrainer(MossImageStyleTrainer):
     def random_preview_batches(components, options, step):
         pairs = getattr(components, "artist_pairs", None)
         if pairs is None or pairs.local_root is None:
-            raise ValueError("Random preview pairs require a local artist index and offline tags")
+            raise ValueError("Random preview pairs require a local artist index")
         rng = random.Random(options["seed"] + step)
         subset = pairs.processor.subsets[0]
         for _ in range(options["num_pairs"]):
-            a, b = rng.sample(range(len(pairs.rows)), 2)
-            batch = dict(id_a=[str(pairs.rows[a]["id"])], id_b=[str(pairs.rows[b]["id"])],
-                         subsets_a=[subset], subsets_b=[subset])
-            if getattr(components, "latent_cache", None) is None:
-                for index, name in ((a, "image_a"), (b, "image_b")):
-                    image = pairs.process(pairs.fetch(index), rng)
-                    if image is None:
-                        raise ValueError("Selected preview image failed the training geometry filters")
-                    batch[name] = image["image"].unsqueeze(0)
-            yield batch
+            # Online tagging has no cache roster that pre-excludes geometry rejects.
+            for _attempt in range(256):
+                a, b = rng.sample(range(len(pairs.rows)), 2)
+                batch = dict(id_a=[str(pairs.rows[a]["id"])], id_b=[str(pairs.rows[b]["id"])],
+                             subsets_a=[subset], subsets_b=[subset])
+                if getattr(components, "latent_cache", None) is None:
+                    images = [pairs.process(pairs.fetch(index), rng) for index in (a, b)]
+                    if any(image is None for image in images):
+                        continue
+                    batch.update((name, image["image"].unsqueeze(0))
+                                 for name, image in zip(("image_a", "image_b"), images))
+                yield batch
+                break
+            else:
+                raise ValueError("No random preview pair passed the training geometry filters in 256 attempts")
 
     @torch.no_grad()
     def sample_images(self, components, stream, config, folder, step, batches_seen):

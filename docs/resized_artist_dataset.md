@@ -161,14 +161,21 @@ Other controls: `--quality 92`, `--workers 4`, `--reserve-disk-gib 8`,
 `--max-member-mib 128`, `--max-image-pixels 64000000`, `--retries 5`.
 Changes to quality/bucket/image-limit settings require a new output directory.
 
-Local training reads these compact shards directly. For Colab, use
-`tools/pack_artist_dataset.py --dataset PATH --output images.tar` to repack a
-completed `local_shards` snapshot or selected subset into one portable image tar.
-The packer reads only selected image byte ranges, verifies their SHA256 hashes,
-and preserves the final index and image bytes without decoding or re-encoding.
-Upload the tar and its matching completed tag cache to Drive; the Anima notebook
-stages them on Colab SSD. Raw shard tars alone do not include the final artist
-index required by that staging workflow.
+Local training reads these compact shards directly. The Anima Colab notebook
+also accepts a manual tar of this whole folder at
+`MyDrive/moss-training/danbooru-artists-512.tar`. It detects nested compact shard
+tars and hidden indexes, reuses embedded artist/date records when available,
+and downloads/retains missing post metadata from Hugging Face otherwise. It
+builds the p20 selection over every detected complete shard and reads images by absolute offset from
+the staged outer tar. No separate inner-tar/image extraction or tag-cache upload
+is needed; OppaiOracle V1.1 tags targets online. See the
+[Colab preparation details](anima_artist_200k_training.md#colab-with-google-drive-inputs).
+
+`tools/pack_artist_dataset.py --dataset PATH --output images.tar` remains an
+option for repacking a completed `local_shards` snapshot or selected subset
+into one smaller portable image tar. The packer reads only selected byte ranges,
+verifies their SHA256 hashes, and preserves index and image bytes without
+decoding or re-encoding.
 
 ## Test scope
 

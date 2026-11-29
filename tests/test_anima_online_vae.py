@@ -78,6 +78,41 @@ class TestAnimaOnlineVAE(unittest.TestCase):
         self.assertTrue(all(parameter.grad is None for parameter in components.vae.parameters()))
         self.assertTrue(all(parameter.dtype == torch.float32 for parameter in components.dit.parameters() if parameter.requires_grad))
 
+    def test_online_tagging_keeps_artist_index_available_for_random_previews(self):
+        config = copy.deepcopy(self.config)
+        config.pop("tag_cache")
+        config["latent_pair_filter"] = dict(enabled=False)
+        config["jpeg_denoiser"] = dict(enabled=False)
+        pairs = SimpleNamespace(local_root=ROOT)
+        components = SimpleNamespace()
+        loader = SimpleNamespace(dataset=SimpleNamespace(artist_pairs=pairs))
+        with mock.patch("library.anima_tag_cache.load_anima_tags", side_effect=AssertionError("Read offline tags")):
+            AnimaStyleTrainer().prepare_dataset(components, loader, config, "cpu")
+        self.assertIs(components.artist_pairs, pairs)
+        self.assertFalse(hasattr(components, "cached_tags"))
+
+    def test_online_random_previews_retry_geometry_rejections_without_cached_tags(self):
+        valid = dict(image=torch.zeros(3, 8, 8))
+        pairs = SimpleNamespace(local_root=ROOT, rows=[dict(id="a"), dict(id="b")],
+                                processor=SimpleNamespace(subsets=[object()]), fetch=lambda index: index,
+                                process=mock.Mock(side_effect=[None, valid, valid, valid]))
+        components = SimpleNamespace(artist_pairs=pairs)
+        batches = list(AnimaStyleTrainer.random_preview_batches(components, dict(seed=42, num_pairs=1), 300))
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(pairs.process.call_count, 4)
+        self.assertEqual(tuple(batches[0]["image_a"].shape), (1, 3, 8, 8))
+        self.assertEqual(tuple(batches[0]["image_b"].shape), (1, 3, 8, 8))
+        self.assertNotEqual(batches[0]["id_a"], batches[0]["id_b"])
+
+    def test_online_random_preview_retries_are_bounded(self):
+        pairs = SimpleNamespace(local_root=ROOT, rows=[dict(id="a"), dict(id="b")],
+                                processor=SimpleNamespace(subsets=[object()]), fetch=lambda index: index,
+                                process=mock.Mock(return_value=None))
+        components = SimpleNamespace(artist_pairs=pairs)
+        with self.assertRaisesRegex(ValueError, "256 attempts"):
+            list(AnimaStyleTrainer.random_preview_batches(components, dict(seed=42, num_pairs=1), 300))
+        self.assertEqual(pairs.process.call_count, 512)
+
     def test_rejected_candidate_does_not_advance_optimizer_or_accumulation(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as temporary:
             root = Path(temporary)

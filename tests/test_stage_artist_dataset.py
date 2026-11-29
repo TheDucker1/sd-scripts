@@ -16,6 +16,9 @@ from PIL import Image
 
 from library.danbooru_index import IMAGE_DTYPE, file_sha256, load_artist_index, write_index_arrays, write_index_json
 from library.moss_image_artist_dataset import MossArtistPairs
+from library.moss_image_style_dataset import MossStylePairDataset
+from library.anima_tag_cache import load_anima_tags, tag_cache_identity
+from tools.pack_artist_dataset import pack_dataset
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/colab'))
 
 from stage_artist_dataset import copy_archive, stage_dataset
@@ -140,6 +143,64 @@ class TestStageArtistDataset(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
             stage_dataset(self.archive, self.output, storage="local")
         self.assertFalse((self.output / "manifest.json").exists())
+
+    def sharded_source(self):
+        source = self.root / "sharded"
+        source.mkdir()
+        rows = self.rows.copy()
+        archives = []
+        for number in range(2):
+            path = source / f"shard-{number}.tar"
+            with tarfile.open(path, "w") as archive:
+                for index in range(number, len(rows), 2):
+                    member = tarfile.TarInfo(self.files[index])
+                    member.size = len(self.payloads[index])
+                    rows[index]["archive"] = number
+                    rows[index]["offset"] = archive.offset + 512
+                    archive.addfile(member, io.BytesIO(self.payloads[index]))
+                # Upstream shards can also contain images outside the selection.
+                member = tarfile.TarInfo(f"images/excluded-{number}.jpg")
+                member.size = 1
+                archive.addfile(member, io.BytesIO(b"x"))
+            archives.append(dict(file=path.name, size=path.stat().st_size))
+        write_index_arrays(source / "artist-index.npz", images=rows, artists=np.array(["a", "b"]),
+            files=np.array(self.files), sha256=np.array([hashlib.sha256(value).hexdigest() for value in self.payloads], dtype="S64"))
+        manifest = json.loads((self.source / "manifest.json").read_text())
+        write_index_json(source / "manifest.json", dict(manifest, storage="local_shards", archives=archives,
+            index_sha256=file_sha256(source / "artist-index.npz")))
+        return source, rows
+
+    def test_pack_selected_shards_preserves_captions_and_payloads_after_staging(self):
+        source, rows = self.sharded_source()
+        settings = dict(datasets=[dict(resolution=[64, 64], enable_bucket=False, subsets=[{}])])
+        original = MossStylePairDataset(artist_index=source, **settings).artist_pairs
+        self.addCleanup(original.local_shards.close)
+        tagger = dict(profile="offline-fixture")
+        tags = self.root / "tag-cache.json"
+        captions = {str(int(row["id"])): "fixture caption" for row in rows}
+        write_index_json(tags, dict(identity=tag_cache_identity(original, tagger), captions=captions))
+
+        packed = self.root / "selected.tar"
+        pack_dataset(source, packed)
+        with tarfile.open(packed) as archive:
+            self.assertEqual(set(archive.getnames()), {"manifest.json", "artist-index.npz", *self.files})
+        stage_dataset(packed, self.output, storage="local")
+        staged = MossStylePairDataset(artist_index=self.output, **settings).artist_pairs
+        self.addCleanup(staged.local_tar.close)
+        np.testing.assert_array_equal(staged.rows, rows)
+        self.assertEqual(load_anima_tags(tags, staged, tagger), captions)
+        for index, payload in enumerate(self.payloads):
+            self.assertEqual(staged.fetch(index), payload)
+
+    def test_pack_corrupt_shard_never_publishes_completed_archive(self):
+        source, rows = self.sharded_source()
+        with (source / "shard-0.tar").open("r+b") as handle:
+            handle.seek(int(rows[0]["offset"]))
+            handle.write(b"x" * int(rows[0]["size"]))
+        packed = self.root / "selected.tar"
+        with self.assertRaisesRegex(ValueError, "Corrupt selected shard image"):
+            pack_dataset(source, packed)
+        self.assertFalse(packed.exists())
 
 
 if __name__ == "__main__":

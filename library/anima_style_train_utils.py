@@ -179,6 +179,9 @@ def build_anima_style_components(config, device):
         config["adapter_initialization"] = dict(
             format=adapter_format, checkpoint=Path(adapter_path).name, sha256=metadata["weights_sha256"],
         )
+        previous = metadata.get("metadata", {}).get("adapter_initialization") or {}
+        if previous.get("mode") is not None:
+            config["adapter_initialization"]["mode"] = previous["mode"]
         logger.info("Initialized Anima reference and target adapters and mode embedding from %s (weights only)", adapter_path)
     elif adapter_format == "snapref_v1a":
         if adapter_path is None:

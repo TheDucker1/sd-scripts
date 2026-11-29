@@ -73,3 +73,59 @@ resuming this scheduled run.
 
 Only tiny random models are used for local verification. The full 2B run and
 its peak VRAM/throughput are not benchmarked by the preparation step.
+
+## Colab with Google Drive inputs
+
+Use [`tools/colab/anima_style_setup.ipynb`](../tools/colab/anima_style_setup.ipynb)
+on the updated `style_loss` branch. It reads the same rank-32 profile and stages
+the dataset and captions on Colab SSD, with online VAE encoding and classifier
+filtering. CSP JPEG cleanup is disabled and no CSP weights are needed. Attention
+uses PyTorch SDPA instead of the separate `flash-attn` package. Schedule,
+tag retention, bucket geometry and checkpoint CPU offload follow the local run.
+
+Pack the completed selected dataset on the machine that holds it:
+
+```bat
+python tools\pack_artist_dataset.py --dataset work\danbooru-0000-0101-p20 --output images.tar
+```
+
+The packer supports both loose images and the selected `local_shards` dataset.
+It preserves the bytes and index ordering used by the portable tag-cache
+identity; only selected images are included. Keep this archive unchanged across
+Colab runtime restarts so the staged index remains stable for resume.
+
+Under `MyDrive/moss-training/`, upload:
+
+- `danbooru-0000-0101-p20/images.tar`
+- `danbooru-0000-0101-p20/tags-oppai-v1_1/tag-cache.json`
+
+The Colab initializer uses SnapRef v2s PRE1 Style mode; the local launcher's v2a
+initializer described above is unchanged. Model setup downloads the original
+`snapref_v2s_pre1.safetensors` from
+[`0ppxnhximxr/snapref-v2s`](https://huggingface.co/0ppxnhximxr/snapref-v2s), pinned
+to `c6545c1c278fe15018c5a8bf3a23c6e99810a6cb`, and verifies SHA256
+`95f91797827cbf5efd86e29fac5b2646df1505d46acb20f913877b3c9a429609`.
+On the Colab CPU, `tools/compress_anima_snapref.py --mode style` sums the scaled
+reference r128 and style r64 updates, then jointly SVD-compresses them to one
+reference r32 LoRA. It compresses the target r64 to r32 separately and retains
+the style-mode embedding. Truncation is approximate; the compression receipt
+reports retained energy against the combined update. The resulting initializer
+uses FP32 rank/alpha 32 for both streams and has no separate style branch.
+No initializer upload is required. The FP8 inference variant is not used.
+
+Training and previews use the existing two-stream forward pass: one reference
+LoRA, one target LoRA, and one trainable reference-mode vector. Dataset, loss,
+optimizer, noise distribution, schedule and sampling defaults are unchanged.
+Checkpoints retain mode provenance. The exporter writes these checkpoints for
+the current SnapRef node's Style mode using just the merged reference adapter;
+it does not restore the original r128 branch.
+
+To reuse a merged v2s Style initializer from Drive, set `INIT_SOURCE` to its
+`Path` and keep `INIT_IS_COMPRESSED=True`. For an original v2s adapter on Drive,
+set that flag to `False` instead. Old v2a initializers are rejected by the input
+validation cell. Edit the options cell for different Drive paths. No latent-cache tar, tagging
+progress journal or tagger checkpoint is required. A metadata validation cell
+checks the completed captions against the staged dataset/geometry and checks
+the initializer ranks before loading base models. The default Drive run folder
+is `anima-artist-p20-v2s-r32-200k-colab`; rerunning the launch cell resumes its latest
+completed checkpoint, including optimizer and scheduler state.

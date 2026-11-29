@@ -19,6 +19,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ref-rank", type=int, default=32)
     parser.add_argument("--tgt-rank", type=int, default=32)
+    parser.add_argument("--mode", choices=("cs", "char", "style"),
+                        help="Merge branches active in this mode and keep its embedding (required for v2s)")
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args()
     if min(args.ref_rank, args.tgt_rank, args.threads) < 1:
@@ -28,7 +30,8 @@ def main():
         def progress(done, total):
             bar.total = total
             bar.update(done - bar.n)
-        receipt, reused = compress_snapref_checkpoint(args.input, args.output, args.ref_rank, args.tgt_rank, progress)
+        receipt, reused = compress_snapref_checkpoint(args.input, args.output, args.ref_rank, args.tgt_rank,
+                                                     progress, mode=args.mode)
     print(f"{'Verified existing' if reused else 'Saved'} FP32 initializer: {args.output}", flush=True)
     for branch, label in (("ref", "B/reference"), ("tgt", "A/target")):
         modules = [item for item in receipt["modules"] if item["branch"] == branch]

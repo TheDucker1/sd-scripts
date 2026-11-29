@@ -50,6 +50,10 @@ def export_adapter(config, weights, step, output):
     model = config["metadata"]["model_config"]
     if model.get("preset") != "anima-base-v1.0" or model.get("num_blocks") != 28:
         raise ValueError("Expected a checkpoint trained on Anima base v1.0")
+    initialization = config["metadata"].get("adapter_initialization") or {}
+    mode_name = initialization.get("mode", "cs")
+    if mode_name not in ("cs", "char", "style"):
+        raise ValueError(f"Unsupported reference mode: {mode_name!r}")
 
     tensors = {}
     lora = {}
@@ -72,7 +76,8 @@ def export_adapter(config, weights, step, output):
                     raise ValueError(f"Inconsistent rank or alpha for the {stream} branch")
                 metadata["targets"].add(target)
 
-                key = f"anima_ref_kv.{stream}.{name}"
+                merged_style = mode_name == "style" and stream == "ref"
+                key = f"anima_ref_kv.branch.style.{name}" if merged_style else f"anima_ref_kv.{stream}.{name}"
                 down = f"{module}.{prefix}_A"
                 up = f"{module}.{prefix}_B"
                 consumed.update((down, up))
@@ -81,7 +86,7 @@ def export_adapter(config, weights, step, output):
                     value = source.get_tensor(tensor_name)
                     if tuple(value.shape) != shape:
                         raise ValueError(f"Unexpected adapter tensor shape: {tensor_name}: {tuple(value.shape)} != {shape}")
-                    tensors[f"{key}.{leaf}"] = value.to(torch.bfloat16)
+                    tensors[f"{key}.{leaf.removeprefix('lora_') if merged_style else leaf}"] = value.to(torch.bfloat16)
                 tensors[f"{key}.alpha"] = torch.tensor(float(alpha), dtype=torch.float32)
         if set(source.keys()) != consumed or set(lora) != {"ref", "tgt"}:
             raise ValueError("Checkpoint tensor keys differ from the declared two-branch adapter")
@@ -89,7 +94,13 @@ def export_adapter(config, weights, step, output):
     for branch in lora.values():
         branch["targets"] = sorted(branch["targets"])
     metadata = dict(format="anima_ref_kv/1", base="anima-base-v1.0.safetensors", ref_t=10,
-                    modes=["cs"], lora=lora, ref_text="empty", name="SnapRef Anima Style")
+                    modes=[mode_name], lora=lora, ref_text="empty", name="SnapRef Anima Style")
+    if mode_name == "style":
+        # The merged reference update is the entire style-gated branch. There is
+        # no second reference LoRA (not even a zero one) for the node to compute.
+        reference = lora.pop("ref")
+        metadata["branches"] = dict(style=dict(stream="ref", modes=["style"], combine="add", **reference))
+        metadata["mode_lora"] = dict(style=dict(ref=["branch.style"], tgt=["tgt"]))
     if step is not None:
         metadata["step"] = step
     save_file(tensors, str(output), metadata={"anima_ref_kv": json.dumps(metadata)})

@@ -13,7 +13,7 @@ import torch
 
 from library.anima_lora_compression import compress_snapref_checkpoint, snapref_metadata
 from library.anima_models import Anima
-from library.anima_reference import AnimaReference, BranchLoRALinear, install_reference_lora
+from library.anima_reference import AnimaReference, BranchLoRALinear, install_reference_lora, load_snapref_adapter
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +79,91 @@ class TestSvdInitialization(unittest.TestCase):
             handle.write(bytes([previous[0] ^ 1]))
         with self.assertRaises(FileExistsError):
             self.compress()
+
+    def add_style_branch(self):
+        with safe_open(str(self.source), framework="pt", device="cpu") as handle:
+            weights = {key: handle.get_tensor(key) for key in handle.keys()}
+            metadata = json.loads(handle.metadata()["anima_ref_kv"])
+        style_targets = set()
+        for key, down in list(weights.items()):
+            if not key.startswith("anima_ref_kv.ref.") or not key.endswith(".lora_down"):
+                continue
+            module = key.removeprefix("anima_ref_kv.ref.").removesuffix(".lora_down")
+            style_targets.add(module.split(".", 2)[-1])
+            root = "anima_ref_kv.branch.style." + module
+            up = weights[key.removesuffix(".lora_down") + ".lora_up"]
+            weights[root + ".down"] = (torch.randn(64, down.shape[1]) * 0.02).bfloat16()
+            weights[root + ".up"] = (torch.randn(up.shape[0], 64) * 0.02).bfloat16()
+            # Non-unit scaling verifies that alpha/rank is applied before merging.
+            weights[root + ".alpha"] = torch.tensor(32.0)
+        self.style_mode = torch.linspace(-0.4, 0.5, 64)
+        weights["anima_ref_kv.mode_embed"] = torch.cat((self.modes.float(), self.style_mode[None]))
+        metadata["modes"] = ["cs", "char", "style"]
+        metadata["branches"] = dict(style=dict(stream="ref", modes=["style"], rank=64, alpha=32,
+                                               targets=sorted(style_targets), combine="add"))
+        metadata["mode_lora"] = dict(style=dict(ref=["ref", "branch.style"], tgt=["tgt"]))
+        save_file(weights, str(self.source), metadata={"anima_ref_kv": json.dumps(metadata)})
+        return weights, metadata
+
+    def test_style_initializer_jointly_compresses_ref_preserves_target_and_imports_mode(self):
+        weights, _ = self.add_style_branch()
+        receipt, reused = compress_snapref_checkpoint(self.source, self.output, mode="style")
+        self.assertFalse(reused)
+        self.assertEqual(receipt["identity"]["merged_branches"], ["style"])
+        _, _, metadata = snapref_metadata(self.output)
+        self.assertEqual(metadata["modes"], ["style"])
+        self.assertNotIn("branches", metadata)
+        self.assertNotIn("mode_lora", metadata)
+        with safe_open(str(self.output), framework="pt", device="cpu") as handle:
+            torch.testing.assert_close(handle.get_tensor("anima_ref_kv.mode_embed"), self.style_mode[None], rtol=0, atol=0)
+            self.assertFalse(any(".branch." in key for key in handle.keys()))
+            for key, down in weights.items():
+                if not key.endswith(".lora_down"):
+                    continue
+                root = key.removesuffix(".lora_down")
+                expected = weights[root + ".lora_up"].float() @ down.float()
+                if root.startswith("anima_ref_kv.ref."):
+                    style = root.replace("anima_ref_kv.ref.", "anima_ref_kv.branch.style.")
+                    expected += (weights[style + ".up"].float() @ weights[style + ".down"].float()) * 0.5
+                left, singular, right = torch.linalg.svd(expected, full_matrices=False)
+                actual = handle.get_tensor(root + ".lora_up") @ handle.get_tensor(key)
+                torch.testing.assert_close(actual, (left[:, :32] * singular[:32]) @ right[:32], atol=2e-5, rtol=2e-4)
+        base = Anima(**self.config["anima"])
+        install_reference_lora(base, ref=dict(rank=32, alpha=32), tgt=dict(rank=32, alpha=32))
+        model = AnimaReference(base)
+        provenance = load_snapref_adapter(model, self.output, mode="style")
+        self.assertEqual(provenance["mode"], "style")
+        torch.testing.assert_close(model.reference_mode, self.style_mode, atol=0, rtol=0)
+        self.assertTrue(compress_snapref_checkpoint(self.source, self.output, mode="style")[1])
+        with self.assertRaises(FileExistsError):
+            compress_snapref_checkpoint(self.source, self.output, mode="cs")
+
+    def test_v2s_requires_mode_and_rejects_incomplete_or_inconsistent_branches(self):
+        weights, metadata = self.add_style_branch()
+        with self.assertRaisesRegex(ValueError, "Select --mode"):
+            self.compress()
+        for problem in ("missing_up", "missing_module", "alpha", "shape", "combine", "extra"):
+            with self.subTest(problem=problem):
+                tensors, description = dict(weights), copy.deepcopy(metadata)
+                root = next(key.removesuffix(".down") for key in tensors
+                            if key.startswith("anima_ref_kv.branch.style.") and key.endswith(".down"))
+                if problem == "missing_up":
+                    del tensors[root + ".up"]
+                elif problem == "missing_module":
+                    for leaf in (".down", ".up", ".alpha"):
+                        del tensors[root + leaf]
+                elif problem == "alpha":
+                    tensors[root + ".alpha"] = torch.tensor(64.0)
+                elif problem == "shape":
+                    tensors[root + ".down"] = tensors[root + ".down"][:, :-1]
+                elif problem == "combine":
+                    description["branches"]["style"]["combine"] = "replace"
+                else:
+                    tensors["anima_ref_kv.branch.unknown.blocks.0.self_attn.q_proj.down"] = torch.zeros(2, 64)
+                save_file(tensors, str(self.source), metadata={"anima_ref_kv": json.dumps(description)})
+                with self.assertRaises(ValueError):
+                    compress_snapref_checkpoint(self.source, self.output, mode="style")
+                self.assertFalse(self.output.exists())
 
     def test_loaded_rank32_cpu_and_cuda_updates_and_checkpoint_resume(self):
         from anima_train_style import AnimaStyleTrainer

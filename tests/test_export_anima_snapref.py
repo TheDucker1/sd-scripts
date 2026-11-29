@@ -69,6 +69,28 @@ class TestExportAnimaSnapRef(unittest.TestCase):
         self.assertEqual(weights, self.source)
         self.assertEqual(step, 42)
 
+    def test_style_export_uses_one_merged_reference_branch_and_style_embedding(self):
+        self.config["metadata"]["adapter_initialization"] = dict(mode="style")
+        self.tensors["reference_mode"] = torch.linspace(-0.4, 0.5, 2048)
+        save_file(self.tensors, str(self.source))
+        output = self.root / "style.safetensors"
+        export_adapter(self.config, self.source, 12000, output)
+        with safe_open(str(output), framework="pt", device="cpu") as handle:
+            metadata = json.loads(handle.metadata()["anima_ref_kv"])
+            self.assertEqual(metadata["modes"], ["style"])
+            self.assertEqual(set(metadata["lora"]), {"tgt"})
+            self.assertEqual(metadata["branches"]["style"], dict(
+                stream="ref", modes=["style"], combine="add", rank=2, alpha=2, targets=["self_attn.q_proj"]))
+            self.assertEqual(metadata["mode_lora"], dict(style=dict(ref=["branch.style"], tgt=["tgt"])))
+            self.assertFalse(any(key.startswith("anima_ref_kv.ref.") for key in handle.keys()))
+            torch.testing.assert_close(handle.get_tensor("anima_ref_kv.mode_embed"),
+                                       self.tensors["reference_mode"][None].bfloat16(), atol=0, rtol=0)
+            root = "anima_ref_kv.branch.style.blocks.0.self_attn.q_proj"
+            down, up = handle.get_tensor(root + ".down"), handle.get_tensor(root + ".up")
+            expected = self.tensors["model.blocks.0.self_attn.q_proj.ref_B"] @ self.tensors["model.blocks.0.self_attn.q_proj.ref_A"]
+            torch.testing.assert_close(up.float() @ down.float(), expected, atol=0, rtol=0)
+            self.assertEqual(len(handle.keys()), 7)
+
     def test_missing_configuration_has_clear_error(self):
         save_file(self.tensors, str(self.source))
         with self.assertRaisesRegex(ValueError, "Missing adapter_config.json and embedded"):

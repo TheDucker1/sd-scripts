@@ -123,6 +123,7 @@ class TestSnapRefLoad(unittest.TestCase):
         from library.moss_image_style_train_utils import save_style_checkpoint
 
         load_snapref_adapter(self.model, self.path, mode="char")
+        self.config["adapter_initialization"] = dict(mode="char")
         parameters = [value for value in self.model.parameters() if value.requires_grad]
         checkpoint = Path(self.temporary.name) / "step-000100"
         save_style_checkpoint(checkpoint, SimpleNamespace(dit=self.model), torch.optim.SGD(parameters, lr=1e-4),
@@ -137,6 +138,7 @@ class TestSnapRefLoad(unittest.TestCase):
         components = build_anima_style_components(config, torch.device("cpu"))
         self.assert_imported(components.dit, mode=1)
         self.assertEqual(config["adapter_initialization"]["checkpoint"], checkpoint.name)
+        self.assertEqual(config["adapter_initialization"]["mode"], "char")
 
     @unittest.skipUnless(torch.cuda.is_available(), "Tiny CUDA import check requires a GPU")
     def test_gpu_import_and_optimizer_step_train_both_loaded_streams(self):

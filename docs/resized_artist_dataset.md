@@ -161,9 +161,14 @@ Other controls: `--quality 92`, `--workers 4`, `--reserve-disk-gib 8`,
 `--max-member-mib 128`, `--max-image-pixels 64000000`, `--retries 5`.
 Changes to quality/bucket/image-limit settings require a new output directory.
 
-The old `pack_artist_dataset.py` command packs loose-file datasets. It is not
-needed for these already compact local shards; this worker and loader operate
-directly on the shard directory.
+Local training reads these compact shards directly. For Colab, use
+`tools/pack_artist_dataset.py --dataset PATH --output images.tar` to repack a
+completed `local_shards` snapshot or selected subset into one portable image tar.
+The packer reads only selected image byte ranges, verifies their SHA256 hashes,
+and preserves the final index and image bytes without decoding or re-encoding.
+Upload the tar and its matching completed tag cache to Drive; the Anima notebook
+stages them on Colab SSD. Raw shard tars alone do not include the final artist
+index required by that staging workflow.
 
 ## Test scope
 

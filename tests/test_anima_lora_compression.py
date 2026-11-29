@@ -5,7 +5,7 @@ import unittest
 import torch
 from torch import nn
 
-from library.anima_lora_compression import compress_reference_lora, svd_lora_factors
+from library.anima_lora_compression import compress_reference_lora, svd_lora_factors, svd_lora_sum_factors
 from library.anima_reference import BranchLoRALinear
 
 
@@ -60,6 +60,26 @@ class TestAnimaLoraCompression(unittest.TestCase):
                 svd_lora_factors(down, up, 4, rank)
         with self.assertRaisesRegex(ValueError, "nonfinite"):
             svd_lora_factors(down * float("nan"), up, 4, 2)
+
+    def test_joint_compression_matches_dense_sum_with_different_alpha_scales(self):
+        factors = [(torch.randn(8, 20), torch.randn(17, 8), 12),
+                   (torch.randn(4, 20), torch.randn(17, 4), 2)]
+        expected = sum((up @ down) * (alpha / down.shape[0]) for down, up, alpha in factors)
+        left, singular, right = torch.linalg.svd(expected, full_matrices=False)
+        for rank in (4, 12):
+            down, up, report = svd_lora_sum_factors(factors, rank)
+            torch.testing.assert_close(up @ down, (left[:, :rank] * singular[:rank]) @ right[:rank],
+                                       atol=5e-5, rtol=5e-5)
+            fraction = singular[:rank].square().sum() / singular.square().sum()
+            self.assertAlmostEqual(report["retained_fraction"], fraction.item(), places=5)
+            self.assertEqual(report["source_rank"], 12)
+
+    def test_joint_compression_preserves_cancellation_and_rejects_different_layers(self):
+        down, up = torch.randn(4, 20), torch.randn(17, 4)
+        a, b, _ = svd_lora_sum_factors([(down, up, 4), (down, -up, 4)], 4)
+        torch.testing.assert_close(b @ a, torch.zeros(17, 20), atol=2e-5, rtol=0)
+        with self.assertRaisesRegex(ValueError, "same input/output"):
+            svd_lora_sum_factors([(down, up, 4), (down[:, :-1], up, 4)], 4)
 
 
 if __name__ == "__main__":

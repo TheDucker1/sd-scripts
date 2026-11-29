@@ -44,6 +44,22 @@ optimizer updates. The reference caption defaults to empty and is independent of
 A's prompt. Fixed nonempty reference captions can also be cached during inference.
 The architecture accepts an explicit `ref_context` for that purpose.
 
+The [rank-32 Colab workflow](anima_artist_200k_training.md#colab-with-google-drive-inputs)
+instead initializes from SnapRef v2s PRE1 Style mode. To prepare that initializer:
+
+```sh
+python tools/compress_anima_snapref.py --input snapref_v2s_pre1.safetensors --output snapref-v2s-style-r32-r32.safetensors --ref-rank 32 --tgt-rank 32 --mode style
+```
+
+The compressor forms the sum of the scaled reference r128 and style r64
+updates in factor space before a single SVD truncation per projection, and
+compresses the target r64 separately. It retains only the selected style-mode
+embedding and removes the original mode-gated branches from the initializer.
+Set `reference_adapter.mode="style"` when importing it. Both rank-32 streams
+and the mode vector then train normally; no extra branch or forward computation
+is added. Without `--mode`, compression of older branch-free adapters preserves
+all mode rows as before. A mode must be selected for adapters with extra branches.
+
 ## Export for ComfyUI
 
 Run the CPU-only exporter from the repository root in Windows CMD:
@@ -69,10 +85,15 @@ to the SnapRef BF16 inference format. It loads no base model, text encoder or
 VAE and uses no GPU. Training checkpoints keep their FP32 tensors.
 
 Copy the resulting file into `ComfyUI/models/loras/` and select it in the
-[SnapRef custom node](https://github.com/ArcAnima/SnapRef), using Character &
-Style (`cs`) mode. This trainer exports that single mode. Use the SnapRef node
-to load the adapter; the standard LoRA loader does not implement its reference
-branch or mode embedding.
+[SnapRef custom node](https://github.com/ArcAnima/SnapRef). The exported mode
+follows the checkpoint's initializer provenance (legacy checkpoints default to
+Character & Style, `cs`). For v2s Style initializers, choose Style in the current
+node: the exporter stores the entire trained reference update as a single
+`branch.style` adapter, with no ordinary reference LoRA. It includes the trained
+style-mode embedding and the usual target LoRA, so only one reference adapter
+runs. Native weights-only warm starts preserve this mode provenance as well.
+Use the SnapRef node to load the adapter; the standard LoRA loader does not
+implement its reference branch or mode embedding.
 
 ## Data and loss
 

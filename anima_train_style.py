@@ -14,6 +14,7 @@ from library import compile_utils
 from library.anima_caption_sampling import validate_anima_tag_retention
 from library.anima_jpeg_denoiser import denoise_anima_batch, load_anima_jpeg_denoiser
 from library.anima_latent_pair_filter import AnimaClassifierPairFilter, AnimaLatentPairFilter
+from library.anima_tag_pair_filter import AnimaTagPairFilter
 from library.anima_reference import reference_block, target_block
 from library.anima_style_train_utils import build_anima_style_components, prepare_anima_batch
 from library.moss_image_style_dataset import iter_image_pairs_batch
@@ -55,6 +56,7 @@ class AnimaStyleTrainer(MossImageStyleTrainer):
             if value is not None:
                 config.setdefault("latent_pair_filter", {})[key] = value
         AnimaLatentPairFilter.from_config(config.get("latent_pair_filter", {}))
+        AnimaTagPairFilter.from_config(config.get("tag_pair_filter"))
         if config.pop("auto_resume", False) and resume is None:
             root = Path(getattr(compile_args, "checkpoint_dir", None) or output_dir)
             files = ("complete.json", "training_state.pt", "adapter_config.json", "adapter_model.safetensors")
@@ -109,22 +111,33 @@ class AnimaStyleTrainer(MossImageStyleTrainer):
             if isinstance(pair_filter, AnimaClassifierPairFilter):
                 pair_filter.bind_dataset(pairs, config)
             logger.info("Pair filtering: reject %s; resample within existing artist/date rules", pair_filter.description)
+        tag_filter = AnimaTagPairFilter.from_config(config.get("tag_pair_filter"))
+        if tag_filter is not None:
+            tag_filter.bind_tagger(getattr(components, "tagger", None))
+            components.online_tag_filter = tag_filter
+            logger.info("Tag pair filtering: reject %s; resample within existing artist/date rules", tag_filter.description)
         components.jpeg_denoiser = load_anima_jpeg_denoiser(config.get("jpeg_denoiser"), device)
         if components.jpeg_denoiser is not None and components.jpeg_denoiser.device.type == "cpu":
             pairs.image_postprocessor = components.jpeg_denoiser
 
     @torch.no_grad()
     def prepare_training_batch(self, components, batch, config, device, stage_timer):
+        tag_filter = getattr(components, "online_tag_filter", None)
         pair_filter = getattr(components, "online_pair_filter", None)
         if getattr(components, "latent_cache", None) is not None:
             return batch
-        if (pair_filter is None and not config.get("vae_encoder_only", False)
+        if (tag_filter is None and pair_filter is None and not config.get("vae_encoder_only", False)
                 and getattr(components, "jpeg_denoiser", None) is None):
             return batch
         from library.moss_image_style_train_utils import encode_style_images
 
         with stage_timer.measure("jpeg_denoise"):
             batch = dict(denoise_anima_batch(components, batch))
+        if tag_filter is not None:
+            with stage_timer.measure("tag_filter"):
+                batch = tag_filter.filter_batch(components.tagger, batch, device)
+            if batch is None:
+                return None
         for source, target, label in (("image_a", "latent_a", "vae_encode_A"), ("image_b", "latent_b", "vae_encode_B")):
             with stage_timer.measure(label):
                 # Encoding is always batch one, including mixed image buckets.

@@ -246,8 +246,11 @@ def prepare_anima_batch(components, batch, device, rng, current_step=0, max_step
         return [value.to(device) for value in values] if ragged else values.to(device)
 
     if tags is None:
-        with timer.measure("tagger"):
-            prompts = components.tagger.prompts(components.tagger(move(a)), rng, shuffle="subsets_a" not in batch)
+        if "tag_scores_a" in batch:
+            prompts = components.tagger.prompts(batch["tag_scores_a"], rng, shuffle="subsets_a" not in batch)
+        else:
+            with timer.measure("tagger"):
+                prompts = components.tagger.prompts(components.tagger(move(a)), rng, shuffle="subsets_a" not in batch)
     else:
         prompts = [tags[post_id] for post_id in batch["id_a"]]
     if "subsets_a" in batch or tag_retention is not None:

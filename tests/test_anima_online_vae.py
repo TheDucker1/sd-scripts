@@ -17,6 +17,7 @@ import torch
 
 from anima_train_style import AnimaStyleTrainer
 from library.anima_latent_pair_filter import AnimaLatentPairFilter
+from library.anima_tag_pair_filter import AnimaTagPairFilter
 from library.anima_style_train_utils import build_anima_style_components
 from library.moss_image_style_train_utils import StyleStageTimer
 from library.moss_image_style_dataset import MossStylePairDataset
@@ -147,6 +148,61 @@ class TestAnimaOnlineVAE(unittest.TestCase):
             state = torch.load(root / "run/step-000001/training_state.pt", map_location="cpu", weights_only=True)
             self.assertEqual(state["batches_seen"], 2)
             self.assertEqual(state["step"], 1)
+
+    def test_online_tag_pair_filter_defaults_to_normal_threshold_and_reuses_scores(self):
+        components, config = self.components()
+        del components.cached_tags
+        labels = [
+            dict(name="1girl", category="general", best_threshold=0.0),
+            dict(name="comic", category="general", best_threshold=0.0),
+        ]
+        score_map = {
+            0: torch.tensor([0.9, 0.2]),   # clean
+            1: torch.tensor([0.9, 0.8]),   # comic > 0.75
+            2: torch.tensor([0.9, 0.7]),   # comic <= 0.75 (passes normal threshold)
+        }
+
+        class FakeTagger:
+            def __init__(self):
+                self.labels = labels
+                self.thresholds = {"general": 0.75}
+                self.calls = 0
+
+            def __call__(self, pixels):
+                self.calls += 1
+                return torch.stack([score_map[int(image[0, 0, 0].item())] for image in pixels])
+
+            def prompts(self, scores, rng, shuffle=True):
+                return ["1girl" for _ in range(scores.shape[0])]
+
+        components.tagger = FakeTagger()
+        tag_filter = AnimaTagPairFilter.from_config(dict(enabled=True, exclude_tags=["comic"]))
+        tag_filter.bind_tagger(components.tagger)
+        components.online_tag_filter = tag_filter
+        trainer, timer = AnimaStyleTrainer(), StyleStageTimer("cpu")
+
+        bad_b = dict(id_a=["a"], id_b=["b"], image_a=torch.full((1, 3, 8, 8), 0.0), image_b=torch.full((1, 3, 8, 8), 1.0))
+        with mock.patch.object(components.vae, "encode_for_dit", side_effect=AssertionError("Encoded rejected pair")):
+            self.assertIsNone(trainer.prepare_training_batch(components, bad_b, config, "cpu", timer))
+        self.assertEqual(components.tagger.calls, 1)
+        self.assertEqual(tag_filter.rejected, 1)
+
+        # Cached rejected post ID skips tagger and VAE on repeat.
+        with mock.patch.object(components.vae, "encode_for_dit", side_effect=AssertionError("Encoded cached reject")):
+            self.assertIsNone(trainer.prepare_training_batch(components, bad_b, config, "cpu", timer))
+        self.assertEqual(components.tagger.calls, 1)
+
+        # Accepted pair (0.7 <= 0.75) reuses tag_scores_a without re-running tagger in process_batch.
+        good = dict(id_a=["a"], id_b=["c"], image_a=torch.full((1, 3, 8, 8), 0.0), image_b=torch.full((1, 3, 8, 8), 2.0))
+        accepted = trainer.prepare_training_batch(components, good, config, "cpu", timer)
+        self.assertIsNotNone(accepted)
+        self.assertIn("tag_scores_a", accepted)
+        self.assertEqual(components.tagger.calls, 2)
+        trainer.process_batch(components, accepted, config, "cpu", random.Random(42))
+        self.assertEqual(components.tagger.calls, 2)
+
+        with self.assertRaisesRegex(ValueError, "Unknown tag_pair_filter.exclude_tags"):
+            AnimaTagPairFilter(["nonexistent_tag"]).bind_tagger(components.tagger)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_tiny_bf16_cuda_encoder_and_cpu_decoder_keep_lora_gradients(self):
